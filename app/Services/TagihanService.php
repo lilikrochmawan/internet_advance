@@ -12,6 +12,7 @@ use Carbon\Carbon;
 class TagihanService
 {
     private const UNPAID_STATUS = [0, '0', 'belum', '', 2, '2'];
+    private const NON_PIUTANG_UNPAID_STATUS = [0, '0', 'belum', ''];
 
     /**
      * Tagihan bulan depan hanya ditampilkan jika jatuh_tempo <= tanggal ini di bulan depan.
@@ -24,11 +25,12 @@ class TagihanService
         return Pelanggan::getIdsBySamePhone($noTelp);
     }
 
-    public function applyUnpaidFilter(Builder $query): Builder
+    public function applyUnpaidFilter(Builder $query, bool $includePiutang = true): Builder
     {
-        return $query->where(function (Builder $builder) {
+        $statuses = $includePiutang ? self::UNPAID_STATUS : self::NON_PIUTANG_UNPAID_STATUS;
+        return $query->where(function (Builder $builder) use ($statuses) {
             $builder->whereNull('status_bayar')
-                ->orWhereIn('status_bayar', self::UNPAID_STATUS);
+                ->orWhereIn('status_bayar', $statuses);
         });
     }
 
@@ -81,14 +83,15 @@ class TagihanService
 
         [$targetMonth, $nextMonthStr] = $this->resolveMonthWindow($currentMonth);
 
-        // Ambil keduanya lalu filter early-due di PHP
+        // Ambil keduanya lalu filter early-due di PHP (exclude piutang status_bayar = 2 agar tidak terhitung ganda dengan sumPiutang)
         return (int) $this->applyUnpaidFilter(
             Tagihan::whereIn('id_pelanggan', $pelangganIds)
                 ->whereIn('bulan_tahun', [$targetMonth, $nextMonthStr])
                 ->where(function (Builder $query) {
                     $query->where('manual_invoice', 0)
                         ->orWhereNull('manual_invoice');
-                })
+                }),
+            false
         )
         ->get()
         ->filter(function (Tagihan $inv) use ($targetMonth, $nextMonthStr) {
@@ -112,10 +115,17 @@ class TagihanService
             return 0;
         }
 
+        // Exclude piutang (status_bayar = 2) agar tidak terhitung ganda dengan sumPiutang
         return (int) $this->applyUnpaidFilter(
             Tagihan::whereIn('id_pelanggan', $pelangganIds)
-                ->where('manual_invoice', 1)
+                ->where('manual_invoice', 1),
+            false
         )->sum(DB::raw('COALESCE(jml_bayar, 0) - COALESCE(terbayar, 0)'));
+    }
+
+    public function sumTotalUnpaid(array $pelangganIds, ?string $currentMonth = null): int
+    {
+        return (int) $this->getUnpaidInvoices($pelangganIds, $currentMonth)->sum('amount');
     }
 
     public function getUnpaidInvoices(array $pelangganIds, ?string $currentMonth = null): Collection
@@ -183,6 +193,64 @@ class TagihanService
             })
             ->filter(fn($item) => $item['amount'] > 0)
             ->values();
+    }
+
+    /**
+     * Hitung jatuh tempo bulan berikutnya dengan aman saat tagihan dibayar.
+     * Menghindari bug PHP modify('+1 Month') pada tanggal 29/30/31 dan mencegah loncat 2 bulan.
+     *
+     * @param  object|null  $pelanggan
+     * @param  iterable     $paidTagihans  Koleksi/array tagihan yang dibayar
+     * @param  object|null  $settings
+     */
+    public function calculateNextJatuhTempo(?object $pelanggan, iterable $paidTagihans, ?object $settings = null): string
+    {
+        $settings = $settings ?: DB::table('tb_profile')->first();
+        $tipe = $settings->tipe_jatuh_tempo ?? 'tanggal_tetap';
+        $defaultHari = (int) ($settings->hari_jatuh_tempo ?? 10);
+        $adjustLate = (int) ($settings->adjust_due_date_late ?? 0);
+
+        $paidCollection = collect($paidTagihans)->filter();
+        // Prioritaskan tagihan reguler terbaru (berdasarkan tahun+bulan) untuk menentukan bulan basis
+        $latestRegular = $paidCollection
+            ->filter(fn($t) => (int) ($t->manual_invoice ?? 0) === 0 && is_string($t->bulan_tahun ?? null) && preg_match('/^\d{6}$/', $t->bulan_tahun))
+            ->sortByDesc(fn($t) => substr($t->bulan_tahun, 2, 4) . substr($t->bulan_tahun, 0, 2))
+            ->first();
+
+        $referenceTagihan = $latestRegular ?: $paidCollection->first();
+        $refJatuhTempo = ($pelanggan->jatuh_tempo ?? null) ?: ($referenceTagihan->jatuh_tempo ?? null);
+
+        $dueDay = $defaultHari;
+        if (!empty($refJatuhTempo)) {
+            $dueDay = (int) date('d', strtotime($refJatuhTempo));
+        } elseif ($tipe === 'tanggal_pasang' && !empty($pelanggan->tgl_pemasangan)) {
+            $dueDay = (int) date('d', strtotime($pelanggan->tgl_pemasangan));
+        }
+
+        $todayStr = Carbon::now()->format('Y-m-d');
+        $billDueStr = !empty($referenceTagihan->jatuh_tempo)
+            ? date('Y-m-d', strtotime($referenceTagihan->jatuh_tempo))
+            : (!empty($refJatuhTempo) ? date('Y-m-d', strtotime($refJatuhTempo)) : null);
+
+        if ($billDueStr && $todayStr > $billDueStr && $adjustLate === 1) {
+            $dueDay = (int) date('d', strtotime($todayStr));
+        }
+
+        if ($latestRegular) {
+            $baseMonth = Carbon::createFromFormat('mY', $latestRegular->bulan_tahun)->startOfMonth();
+        } elseif (!empty($refJatuhTempo) && $todayStr < date('Y-m-d', strtotime($refJatuhTempo))) {
+            $baseMonth = Carbon::parse($refJatuhTempo)->startOfMonth();
+        } else {
+            $baseMonth = Carbon::now()->startOfMonth();
+        }
+
+        $nextMonth = $baseMonth->copy()->addMonth();
+        $daysInMonth = $nextMonth->daysInMonth;
+        if ($dueDay > $daysInMonth) {
+            $dueDay = $daysInMonth;
+        }
+
+        return sprintf('%04d-%02d-%02d 23:59:00', $nextMonth->year, $nextMonth->month, $dueDay);
     }
 
     /**
